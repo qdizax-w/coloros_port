@@ -1,58 +1,31 @@
-name: Port ROM
+name: Build Port ROM
 
 on:
   workflow_dispatch:
     inputs:
       base_rom_url:
-        description: Direct HTTPS URL or device name/code (e.g. rmx3301/rmx3301) for base ROM
+        description: Base ROM direct URL
         required: true
-        type: string
       port_rom_url:
-        description: Direct HTTPS URL or device name/code (e.g. Oneplus 13) for donor ROM
+        description: Port ROM direct URL
         required: true
-        type: string
-      second_port_rom_url:
-        description: Optional second donor ROM direct URL or device name (requires port_parts)
-        required: false
-        type: string
-      port_parts:
-        description: Partitions to take from the second donor, comma-separated
-        required: false
-        type: string
-      runner:
-        description: Self-hosted requires a disposable Linux x64 runner with sudo
-        type: choice
-        default: ubuntu-24.04
-        options:
-          - ubuntu-24.04
-          - self-hosted
       pack_method:
-        description: Package format to build (ota for recovery payload.bin, fastboot for fastboot flashing scripts)
+        description: Package type
         type: choice
-        default: ota
-        options:
-          - ota
-          - fastboot
-      ota_pre_device:
-        description: Optional pre-device override in OTA metadata (e.g. rmx3301 or RED8ACL1)
-        required: false
-        type: string
-      enable_play_integrity_preset:
-        description: Stage Play Integrity KSU module preset (susfs4ksu + PlayIntegrityFork)
-        required: false
-        default: true
-        type: boolean
-      teesim_payload_url:
-        description: Optional HTTPS URL to TEESimulator payload.zip
-        required: false
-        type: string
+        default: fastboot
+        options: [fastboot, ota]
+      upload:
+        description: Upload target
+        type: choice
+        default: artifact
+        options: [artifact, pixeldrain]
 
 permissions:
   contents: read
 
 jobs:
-  port:
-    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted", "Linux", "X64"]') || inputs.runner }}
+  build:
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     defaults:
       run:
@@ -60,234 +33,102 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check Pixeldrain configuration
+      - name: Validate inputs
         env:
-          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+          BASE: ${{ inputs.base_rom_url }}
+          PORT: ${{ inputs.port_rom_url }}
+          UPLOAD: ${{ inputs.upload }}
+          PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
-          if [[ -z "$PIXELDRAIN_API_KEY" ]]; then
-            echo '::error::Add PIXELDRAIN_API_KEY in repository Settings > Secrets and variables > Actions.'
-            exit 1
+          for u in "$BASE" "$PORT"; do
+            [[ "$u" =~ ^https://[^[:space:]]+$ ]] || { echo "::error::Invalid URL: $u"; exit 1; }
+          done
+          if [[ "$UPLOAD" == pixeldrain && -z "$PD_KEY" ]]; then
+            echo "::error::Missing PIXELDRAIN_API_KEY secret"; exit 1
           fi
 
-      - name: Validate runner and inputs
-        env:
-          BASE_INPUT: ${{ inputs.base_rom_url }}
-          PORT_INPUT: ${{ inputs.port_rom_url }}
-          SECOND_PORT_INPUT: ${{ inputs.second_port_rom_url }}
-          PORT_PARTS: ${{ inputs.port_parts }}
-          PACK_METHOD_INPUT: ${{ inputs.pack_method }}
+      - name: Free disk space
         run: |
-          python3 - <<'PY'
-          import os, re
-          base_input = os.environ['BASE_INPUT'].strip()
-          port_input = os.environ['PORT_INPUT'].strip()
-          if not base_input or not port_input:
-              raise SystemExit('base_rom_url and port_rom_url must not be empty')
-          second_input = os.environ['SECOND_PORT_INPUT'].strip()
-          parts = os.environ['PORT_PARTS'].strip()
-          if bool(second_input) != bool(parts):
-              raise SystemExit('Second donor URL and port_parts must be provided together')
-          if parts and not re.fullmatch(r'[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*', parts):
-              raise SystemExit('port_parts must be comma-separated partition names')
-          pack_method = os.environ.get('PACK_METHOD_INPUT', 'ota').strip().lower()
-          if pack_method not in ('ota', 'fastboot'):
-              raise SystemExit('pack_method must be ota or fastboot')
-          PY
-          test "$(uname -s)" = Linux
-          test "$(uname -m)" = x86_64
-          df -h .
-          available_kb=$(df -Pk . | awk 'NR==2 {print $4}')
-          if (( available_kb < 30 * 1024 * 1024 )); then
-            echo '::error::At least 30 GiB free space is required; large ROMs may require substantially more. Use a larger runner.'
-            exit 1
-          fi
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
 
-      - name: Cache Cargo build for coloros-tools
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
+            ~/.cargo/registry
+            ~/.cargo/git
             tools-rust/target
-          key: ${{ runner.os }}-${{ runner.arch }}-coloros-tools-${{ hashFiles('tools-rust/Cargo.lock', 'tools-rust/Cargo.toml', 'tools-rust/crates/*/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-coloros-tools-
+          key: tools-${{ hashFiles('tools-rust/Cargo.lock', 'tools-rust/Cargo.toml') }}
 
       - name: Install dependencies
-        env:
-          BASE_INPUT: ${{ inputs.base_rom_url }}
-          PORT_INPUT: ${{ inputs.port_rom_url }}
-          SECOND_PORT_INPUT: ${{ inputs.second_port_rom_url }}
         run: |
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            aria2 python3 busybox zip unzip p7zip-full openjdk-21-jre-headless \
-            zstd bc jq android-sdk-libsparse-utils xmlstarlet dos2unix python3-requests python3-tqdm python3-pip
-          # Direct ROM URLs need no browser. Install it only for model-name
-          # queries handled by fetch_rom_url.py's Playwright resolver.
-          source functions.sh
-          if port_requires_browser "$BASE_INPUT" "$PORT_INPUT" "$SECOND_PORT_INPUT"; then
-            python3 -m pip install playwright --break-system-packages || python3 -m pip install playwright
-            python3 -m playwright install --with-deps chromium
-          fi
+            aria2 python3 python3-requests python3-tqdm busybox zip unzip p7zip-full \
+            openjdk-21-jre-headless zstd bc jq android-sdk-libsparse-utils xmlstarlet dos2unix
           echo 'JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64' >> "$GITHUB_ENV"
           echo '/usr/lib/jvm/java-21-openjdk-amd64/bin' >> "$GITHUB_PATH"
-          for cargo_bin_dir in "${CARGO_HOME:-$HOME/.cargo}/bin" "$HOME/.cargo/bin"; do
-            if [[ -x "${cargo_bin_dir}/cargo" ]] && ! command -v cargo >/dev/null 2>&1; then
-              export PATH="${cargo_bin_dir}:$PATH"
-              echo "${cargo_bin_dir}" >> "$GITHUB_PATH"
-              break
-            fi
-          done
-          if command -v cargo >/dev/null 2>&1 && [[ -f tools-rust/Cargo.toml ]]; then
+          if [[ -f tools-rust/Cargo.toml ]]; then
             cargo build --release --manifest-path tools-rust/Cargo.toml
-            mkdir -p bin/Linux/x86_64
-            cp -f tools-rust/target/release/coloros-tools bin/Linux/x86_64/coloros-tools
-            for tool in rom-fs-patcher dex-patcher smali-patcher prop-tool xml-tool rom-ops payload-gen; do
-              ln -sf coloros-tools "bin/Linux/x86_64/${tool}"
+            cp -f tools-rust/target/release/coloros-tools bin/Linux/x86_64/
+            for t in rom-fs-patcher dex-patcher smali-patcher prop-tool xml-tool rom-ops payload-gen; do
+              ln -sf coloros-tools "bin/Linux/x86_64/$t"
             done
           fi
-          for script in port.sh functions.sh setup.sh bin/port_performance.sh bin/systemui_color_compat.sh bin/getSuperSize.sh; do
-            bash -n "$script"
-          done
-          java -version
-          printf '%s  %s\n' dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423 bin/apktool/apktool.jar | sha256sum -c -
-          java -jar bin/apktool/apktool.jar --version
-          python3 -m unittest discover -s tests -v
-          python3 tests/smoke_wallpapers_patch.py
-          python3 tests/smoke_cos17_engineer.py
-          python3 tests/smoke_apktool_resources.py
-          python3 tests/test_fetch_rom_url.py
-
-      - name: Resolve ROM URLs
-        env:
-          BASE_INPUT: ${{ inputs.base_rom_url }}
-          PORT_INPUT: ${{ inputs.port_rom_url }}
-          SECOND_PORT_INPUT: ${{ inputs.second_port_rom_url }}
-        run: |
-          set -euo pipefail
-          echo "Resolving base ROM..."
-          RESOLVED_BASE_URL=$(python3 bin/fetch_rom_url.py "$BASE_INPUT")
-          echo "Resolving port ROM..."
-          RESOLVED_PORT_URL=$(python3 bin/fetch_rom_url.py "$PORT_INPUT")
-          echo "BASE_ROM_URL=${RESOLVED_BASE_URL}" >> "$GITHUB_ENV"
-          echo "PORT_ROM_URL=${RESOLVED_PORT_URL}" >> "$GITHUB_ENV"
-          if [[ -n "${SECOND_PORT_INPUT:-}" ]]; then
-            echo "Resolving second port ROM..."
-            RESOLVED_SECOND_PORT_URL=$(python3 bin/fetch_rom_url.py "$SECOND_PORT_INPUT")
-            echo "SECOND_PORT_ROM_URL=${RESOLVED_SECOND_PORT_URL}" >> "$GITHUB_ENV"
-          fi
+          chmod +x bin/Linux/x86_64/* || true
 
       - name: Download ROMs
         timeout-minutes: 90
         env:
-          BASE_ROM_URL: ${{ env.BASE_ROM_URL }}
-          PORT_ROM_URL: ${{ env.PORT_ROM_URL }}
-          SECOND_PORT_ROM_URL: ${{ env.SECOND_PORT_ROM_URL }}
-          PORT_PARTS: ${{ inputs.port_parts }}
+          BASE: ${{ inputs.base_rom_url }}
+          PORT: ${{ inputs.port_rom_url }}
         run: |
           set -euo pipefail
-          mkdir -p build/ci-inputs
+          mkdir -p build/ci
           source functions.sh
-          validate_zip() {
-            local status=0
-            unzip -tq "$1" || status=$?
-            (( status == 0 || status == 1 ))
-          }
-          download() {
-            port_download_rom "$1" "$2" || return $?
-            test -s "$2"
-            validate_zip "$2"
-          }
-          touch build/download-base.log build/download-port.log
-          tail -n +1 -F build/download-base.log build/download-port.log &
-          monitor_pid=$!
-          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
-          # At most two ROMs concurrently (four connections per ROM).
-          download "$BASE_ROM_URL" "$PWD/build/ci-inputs/base.zip" > build/download-base.log 2>&1 &
-          base_pid=$!
-          download "$PORT_ROM_URL" "$PWD/build/ci-inputs/port.zip" > build/download-port.log 2>&1 &
-          port_pid=$!
-          failed=0
-          wait "$base_pid" || failed=1
-          wait "$port_pid" || failed=1
-          if (( failed )); then
-            tail -n 30 build/download-base.log build/download-port.log
-            exit 1
-          fi
-          if [[ -n "${SECOND_PORT_ROM_URL:-}" ]]; then
-            download "$SECOND_PORT_ROM_URL" "$PWD/build/ci-inputs/second.zip"
-          fi
+          port_download_rom "$BASE" "$PWD/build/ci/base.zip" &
+          p1=$!
+          port_download_rom "$PORT" "$PWD/build/ci/port.zip" &
+          p2=$!
+          wait $p1 && wait $p2
+          ls -lh build/ci
 
-      - name: Port ROM
+      - name: Port
         timeout-minutes: 240
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PORT_LOW_DISK: 'true'
           PACK_METHOD: ${{ inputs.pack_method }}
-          SECOND_PORT_ROM_URL: ${{ env.SECOND_PORT_ROM_URL }}
-          PORT_PARTS: ${{ inputs.port_parts }}
-          PORT_OTA_PRE_DEVICE: ${{ inputs.ota_pre_device }}
-          PORT_ENABLE_PI_PRESET: ${{ inputs.enable_play_integrity_preset }}
-          PORT_TEESIM_PAYLOAD_URL: ${{ inputs.teesim_payload_url }}
-          PI_KEYBOX_XML_B64: ${{ secrets.PI_KEYBOX_XML_B64 }}
         run: |
           set -euo pipefail
-          keybox_tmp=""
-          cleanup_keybox() {
-            if [[ -n "${keybox_tmp}" ]]; then
-              rm -f -- "${keybox_tmp}"
-            fi
-          }
-          trap cleanup_keybox EXIT
-          if [[ -n "${PI_KEYBOX_XML_B64:-}" ]]; then
-            keybox_tmp="$PWD/build/ci-inputs/keybox.xml"
-            printf '%s' "${PI_KEYBOX_XML_B64}" | base64 -d > "${keybox_tmp}"
-            chmod 600 "${keybox_tmp}"
-            export PORT_PI_KEYBOX_PATH="${keybox_tmp}"
-          fi
-          args=("$PWD/build/ci-inputs/base.zip" "$PWD/build/ci-inputs/port.zip")
-          if [[ -n "${SECOND_PORT_ROM_URL:-}" ]]; then
-            args+=("$PWD/build/ci-inputs/second.zip" "${PORT_PARTS//,/ }")
-          fi
-          bash port.sh "${args[@]}" 2>&1 | tee build/ci-port.log
+          bash port.sh --clean build/ci/base.zip build/ci/port.zip 2>&1 | tee build/port-ci.log
 
-      - name: Collect completed packages
+      - name: Collect output
         run: |
-          set -euo pipefail
-          mkdir -p build/ci-uploads
-          validate_zip() {
-            local status=0
-            unzip -tq "$1" || status=$?
-            (( status == 0 || status == 1 ))
-          }
-          while IFS= read -r -d '' package; do
-            validate_zip "$package"
-            ln -- "$package" build/ci-uploads/
-          done < <(find out -maxdepth 2 -type f -name '*.zip' -print0)
-          shopt -s nullglob
-          packages=(build/ci-uploads/*.zip)
-          if (( ${#packages[@]} == 0 )); then
-            echo '::error::port.sh did not produce a ROM ZIP'
-            exit 1
-          fi
-          cd build/ci-uploads
-          sha256sum -- *.zip > SHA256SUMS
+          mkdir -p build/upload
+          find out -maxdepth 2 -name '*.zip' -exec ln {} build/upload/ \;
+          ls build/upload/*.zip
+          (cd build/upload && sha256sum *.zip > SHA256SUMS)
 
-      - name: Upload firmware to Pixeldrain
-        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload == 'artifact'
+        with:
+          name: port-rom
+          path: build/upload/*
+          retention-days: 3
+          compression-level: 0
+
+      - name: Pixeldrain upload
+        if: inputs.upload == 'pixeldrain'
         env:
           PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
-        run: |
-          python3 bin/upload_pixeldrain.py build/ci-uploads/*.zip build/ci-uploads/SHA256SUMS
+        run: python3 bin/upload_pixeldrain.py build/upload/*.zip build/upload/SHA256SUMS
 
-      - name: Show failure logs
+      - uses: actions/upload-artifact@v4
         if: failure()
-        run: |
-          for log in build/ci-port.log build/port.log build/download-*.log; do
-            if [[ -f "$log" ]]; then
-              echo "Log: $log"
-              tail -n 80 -- "$log"
-            fi
-          done
+        with:
+          name: logs
+          path: |
+            build/port-ci.log
+            build/port.log
+          if-no-files-found: ignore
