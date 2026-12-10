@@ -64,8 +64,8 @@ custom_dtbo=
 custom_recovery=
 # Кастомный vendor_boot.img / Custom vendor_boot.img (PORT_CUSTOM_VENDOR_BOOT overrides)
 custom_vendor_boot=
-# Переопределение pre-device в OTA metadata (например RED8ACL1 или ferrarri; PORT_OTA_PRE_DEVICE переопределяет)
-ota_pre_device=RED8ACL1
+# RE58A6L1 is device name for Realme 10 Pro+ 5G. however, realme set different device names for this model. Turkey And EU region are RE58A6L1, meanwhile all other regions are RE58A5L1.
+ota_pre_device=RE58A6L1
 
 # KernelSU GitHub 仓库配置 (可选)
 # KernelSU GitHub repository configuration (optional)
