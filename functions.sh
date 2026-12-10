@@ -4357,6 +4357,12 @@ _port::stage_postdata_compat() {
     # compatibility flag below, so it keeps its original vendor/framework
     # compatibility surface.
     if [[ "${port_android_version:-}" == "17" ]]; then
+       local vendor_sdk
+       vendor_sdk="$(grep -m1 '^ro.vendor.build.version.sdk=' "${images_root}/vendor/build.prop" 2>/dev/null | cut -d= -f2)"
+       if [[ "${vendor_sdk}" != "30" ]]; then
+           blue "Not an Android 11 vendor, skipping A17 compat" "Not an Android 11 vendor, skipping A17 compat"
+    port_android_version=16
+fi
         _port::postdata_prepare_mapping "${images_root}" "${backup_root}" || return 1
 
         # These fixes must happen before stage 50 runs fspatch.py/contextpatch.py
